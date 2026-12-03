@@ -156,6 +156,11 @@ void posLoopAccSample(const float accADC[3], uint16_t acc1G)
     accCount++;
 }
 
+struct posLoopCore_s *posLoopGetCore(void)
+{
+    return &core;
+}
+
 void posLoopTask(timeUs_t currentTimeUs)
 {
     const float dt = lastTaskUs ? constrainf(cmpTimeUs(currentTimeUs, lastTaskUs) * 1e-6f, 0.0005f, 0.02f) : 0.002f;
@@ -290,6 +295,11 @@ int posLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
             }
         } else if (enabled) {
             posLoopCoreCommand(&core, engage, land, NULL, now);
+            if (!engage && altLoopConfig()->enabled) {
+                // the host streams engage 0 without a setpoint while it is not flying: the vertical channel must see
+                // it let go too, or the latch of the last disengage refuses the next engage
+                altLoopCoreCommand(alt, false, land, alt->cmdZRef, 0.0f, now);
+            }
         }
         for (int i = 0; i < n; i++) {
             float pos[3];
@@ -317,7 +327,7 @@ int posLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
     sbufWriteU8(dst, alt->state);
     sbufWriteU8(dst, alt->flags);
     sbufWriteU8(dst, alt->failsafe);
-    sbufWriteU8(dst, 0);
+    sbufWriteU8(dst, alt->guard);
     sbufWriteU32(dst, now);
     sbufWriteU16(dst, clampI16(core.est[0].x[0] * 1000.0f));
     sbufWriteU16(dst, clampI16(core.est[1].x[0] * 1000.0f));
@@ -335,7 +345,7 @@ int posLoopMspCommand(int16_t cmdMSP, sbuf_t *src, sbuf_t *dst)
     sbufWriteU16(dst, clampI16(core.est[0].x[2] * 1000.0f));
     sbufWriteU16(dst, clampI16(core.est[1].x[2] * 1000.0f));
     sbufWriteU16(dst, core.est[0].fused);
-    sbufWriteU16(dst, core.est[0].rejected);
+    sbufWriteU16(dst, core.est[0].rejected + alt->est.rejected);    // x and z
     sbufWriteU16(dst, clampU16(core.est[0].lastFixDelay * 1000.0f));
     return MSP_RESULT_ACK;
 }

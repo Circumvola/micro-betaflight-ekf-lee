@@ -137,6 +137,7 @@
 #include "flight/alt_loop.h"
 #endif
 #ifdef USE_POS_LOOP
+#include "flight/pos_ekf.h"
 #include "flight/pos_loop.h"
 #endif
 #include "telemetry/telemetry.h"
@@ -184,6 +185,10 @@ const char * const lookupTableOffOn[] = {
 #ifdef USE_POS_LOOP
 static const char * const lookupTablePosLoopAtt[] = {
     "RATE", "ANGLE",
+};
+
+static const char * const lookupTablePosLoopEst[] = {
+    "KF", "EKF",
 };
 #endif
 
@@ -682,6 +687,7 @@ const lookupTableEntry_t lookupTables[] = {
 #endif
 #ifdef USE_POS_LOOP
     LOOKUP_TABLE_ENTRY(lookupTablePosLoopAtt),
+    LOOKUP_TABLE_ENTRY(lookupTablePosLoopEst),
 #endif
 };
 
@@ -1857,6 +1863,52 @@ const clivalue_t valueTable[] = {
     { "pos_loop_link_delay", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, linkDelayMs) },
     { "pos_loop_stick_release", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 2, 100 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, stickRelease) },
     { "pos_loop_reply_div", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_POS_LOOP_CONFIG, offsetof(posLoopConfig_t, replyDiv) },
+// PG_POS_EKF_CONFIG: pos_loop_est and the error-state EKF's tunables (flight/pos_ekf_link.h has the units)
+    { "pos_loop_est", VAR_UINT8 | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_POS_LOOP_EST }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, est) },
+    { "pos_ekf_rate_hz", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 500 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, rateHz) },
+    { "pos_ekf_acc_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.accNoise) },
+    { "pos_ekf_gyro_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.gyroNoise) },
+    { "pos_ekf_acc_bias_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.accBiasNoise) },
+    { "pos_ekf_gyro_bias_noise", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 5000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.gyroBiasNoise) },
+    { "pos_ekf_acc_bias_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.accBiasMax) },
+    { "pos_ekf_gyro_bias_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.gyroBiasMax) },
+    { "pos_ekf_acc_thr_k", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 3000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.accThrK) },
+    { "pos_ekf_acc_thr_knee", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.accThrKnee) },
+    { "pos_ekf_acc_thr_k_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.accThrKSigma) },
+    { "pos_ekf_fix_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 500 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.fixSigmaMm) },
+    { "pos_ekf_fix_gate", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 20 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.fixGate) },
+    { "pos_ekf_fix_gate_z", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 50 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.fixGateZ) },
+    { "pos_ekf_yaw_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 3000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.yawSigma) },
+    { "pos_ekf_yaw_gate", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 180 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.yawGate) },
+    { "pos_ekf_gate_vel_xy", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.gateVelXy) },
+    { "pos_ekf_gate_vel_z", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.gateVelZ) },
+    { "pos_ekf_gate_acc", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.gateAcc) },
+    { "pos_ekf_dv_fix_max", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 100 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dvFixMax) },
+    { "pos_ekf_db_fix_max", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 200 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dbFixMax) },
+    { "pos_ekf_reanchor_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 2000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.reanchorMaxMm) },
+    { "pos_ekf_refused_gate_xy", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 10, 2000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.refusedGateXyMm) },
+    { "pos_ekf_refused_gate_z", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 10, 2000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.refusedGateZMm) },
+    { "pos_ekf_drag_kx", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 5000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragKx) },
+    { "pos_ekf_drag_ky", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 5000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragKy) },
+    { "pos_ekf_drag_off_x", VAR_INT16 | MASTER_VALUE, .config.minmax = { -2000, 2000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragOffX) },
+    { "pos_ekf_drag_off_y", VAR_INT16 | MASTER_VALUE, .config.minmax = { -2000, 2000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragOffY) },
+    { "pos_ekf_drag_scale", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 2 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragScale) },
+    { "pos_ekf_drag_rpm_ref", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragRpmRef) },
+    { "pos_ekf_drag_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragSigma) },
+    { "pos_ekf_drag_gate", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 20 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragGate) },
+    { "pos_ekf_drag_innov_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 2000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragInnovMax) },
+    { "pos_ekf_drag_dv_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragDvMax) },
+    { "pos_ekf_drag_decim", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 50 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragDecim) },
+    { "pos_ekf_drag_every", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 20 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragEvery) },
+    { "pos_ekf_drag_rate_max", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 10, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragRateMax) },
+    { "pos_ekf_drag_on", VAR_UINT8 | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.dragOn) },
+    { "pos_ekf_zupt_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.zuptSigma) },
+    { "pos_ekf_zupt_decim", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 50 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.zuptDecim) },
+    { "pos_ekf_gyro_zero_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 10000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.gyroZeroSigma) },
+    { "pos_ekf_level_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.levelSigma) },
+    { "pos_ekf_tilt_every", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 2000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.tiltRefEvery) },
+    { "pos_ekf_tilt_sigma", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 10, 1000 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.tiltRefSigma) },
+    { "pos_ekf_tilt_reset", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 1, 90 }, PG_POS_EKF_CONFIG, offsetof(posEkfConfig_t, s.tiltResetMax) },
 #endif
 
 #ifdef USE_ALT_LOOP
@@ -1882,6 +1934,8 @@ const clivalue_t valueTable[] = {
     { "alt_loop_fix_timeout", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 100, 5000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, fixTimeoutMs) },
     { "alt_loop_link_delay", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 500 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, linkDelayMs) },
     { "alt_loop_land_disarm", VAR_UINT8 | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, landDisarm) },
+    { "alt_loop_ceiling", VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, ceilingCm) },
+    { "alt_loop_acc_up", VAR_UINT8 | MASTER_VALUE, .config.minmaxUnsigned = { 5, 60 }, PG_ALT_LOOP_CONFIG, offsetof(altLoopConfig_t, accUp) },
 #endif
 
 #ifdef USE_HIL_SIH
@@ -1923,6 +1977,7 @@ const clivalue_t valueTable[] = {
     { "hil_vtx_pit",            VAR_UINT8  | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, vtxPit) },
     { "hil_acc_thr_k",          VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 3000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, accThrK) },
     { "hil_acc_thr_knee",       VAR_UINT16 | MASTER_VALUE, .config.minmaxUnsigned = { 0, 1000 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, accThrKnee) },
+    { "hil_thrust_expo",        VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 10, 30 }, PG_HIL_SIH_CONFIG, offsetof(hilSihConfig_t, thrustExpo) },
 #endif
 };
 

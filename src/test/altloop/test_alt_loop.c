@@ -155,6 +155,7 @@ typedef struct {
     float zAtEnd;
     uint8_t stateEnd;
     bool falseTouchdown;
+    float zCut;             // m: the highest true height at which the motors were stopped (0: never in the air)
 } simResult_t;
 
 #define MAXQ 64
@@ -214,6 +215,9 @@ static simResult_t runSim(const simCfg_t *s)
             }
         }
         if (!armed) {
+            if (thrCmd > 0.0f && z > r.zCut) {
+                r.zCut = z;
+            }
             thrCmd = 0.0f;
         }
         if (t < s->holdFrom && z > r.zPeakTakeoff) {
@@ -285,7 +289,11 @@ static simResult_t runSim(const simCfg_t *s)
             accN = 0;
             const uint16_t lo = c.liftoffs, td = c.touchdowns;
             const float out = altLoopCoreUpdate(&c, &in);
+            const float thrPrev = thrCmd;
             thrCmd = altLoopCoreActive(&c) ? out : 0.0f;
+            if (thrPrev > 0.0f && thrCmd <= 0.0f && z > r.zCut) {
+                r.zCut = z;
+            }
             if (c.liftoffs != lo) {
                 r.liftoffT = t;
             }
@@ -295,9 +303,9 @@ static simResult_t runSim(const simCfg_t *s)
                     r.falseTouchdown = true;
                 }
             }
-            if (getenv("ALT_TRACE") && k % 100 == 1 && t > 11.5f && t < 16.0f) {
-                printf("t %.2f z %.3f vz %.3f | est z %.3f vz %.3f b %.2f | st %d fl 0x%02x fs %d thr %.3f hov %.3f integ %.2f ct %.2f\n",
-                       t, z, vz, c.est.x[0], c.est.x[1], c.est.x[2], c.state, c.flags, c.failsafe, c.thrOut,
+            if (getenv("ALT_TRACE") && k % 100 == 1 && t > atof(getenv("ALT_TRACE")) && t < atof(getenv("ALT_TRACE")) + 4.5f) {
+                printf("t %.2f z %.3f vz %.3f | est z %.3f vz %.3f b %.2f | st %d fl 0x%02x fs %d g %d dv %.2f vi %.2f thr %.3f hov %.3f integ %.2f ct %.2f\n",
+                       t, z, vz, c.est.x[0], c.est.x[1], c.est.x[2], c.state, c.flags, c.failsafe, c.guard, c.dvLeak, c.vzImu, c.thrOut,
                        c.hover.thr, c.integ, c.contactTime);
             }
             if (c.disarmRequest && armed) {
@@ -445,7 +453,8 @@ static void testHostStall(void)
         const simResult_t r = runSim(&s);
         printf("host stall %.1f s in the air: touchdowns %d, disarmed %d, state %d, hold z %.3f sd %.4f max %.3f\n",
                gaps[i], r.touchdowns, r.disarmed, r.stateEnd, r.zMean, r.zSd, r.zMax);
-        CHECK(r.touchdowns == 0 && !r.disarmed && r.stateEnd == ALT_STATE_FLY && r.zMax < 0.03f,
+        // (0.04: in flight one fix moves the bias by at most dbFixMax, so it settles a little slower after the stall)
+        CHECK(r.touchdowns == 0 && !r.disarmed && r.stateEnd == ALT_STATE_FLY && r.zMax < 0.04f,
               "a %.1f s host stall rides through", gaps[i]);
     }
 }
@@ -480,6 +489,286 @@ static void testTakeoffVisionGap(void)
     CHECK(fabsf(r.zMean - 0.33f) < 0.01f, "then holds 0.33 m (%.3f)", r.zMean);
 }
 
+// the host gone (no commands, no fixes) during the take-off, before or just after the true lift-off that the loop
+// has not seen yet: the motors never stop in the air; it comes down blind, then the touchdown stops and disarms it
+static void testTakeoffHostLoss(void)
+{
+    const float lossAt[] = { 0.9f, 1.2f, 1.5f, 1.8f, 1.9f, 2.0f };
+    for (unsigned i = 0; i < sizeof(lossAt) / sizeof(lossAt[0]); i++) {
+        simCfg_t s = baseCfg();
+        s.duration = 12.0f;
+        s.cmdLossAt = lossAt[i];
+        s.holdFrom = 11.0f;
+        s.holdTo = 12.0f;
+        const simResult_t r = runSim(&s);
+        printf("host loss at %.1f s in the take-off: true lift %.2f, peak z %.3f, lift-offs %d, touchdowns %d, "
+               "disarmed %d at %.2f, motors stopped at z %.3f\n", lossAt[i], r.trueLiftT, r.zPeakTakeoff, r.liftoffs,
+               r.touchdowns, r.disarmed, r.disarmT, r.zCut);
+        CHECK(r.zCut < 0.01f, "host loss at %.1f s: the motors stop on the floor (z %.3f)", lossAt[i], r.zCut);
+        CHECK(r.disarmed && r.zAtEnd < 0.01f, "host loss at %.1f s: down and disarmed", lossAt[i]);
+        CHECK(r.zPeakTakeoff < 0.3f, "host loss at %.1f s: no climb-away (peak %.3f m)", lossAt[i], r.zPeakTakeoff);
+    }
+}
+
+// the estimator in flight (strict, the 20261203 real flights): a step the vision makes is refused for good unless small
+// and consistent; the gate does not open while it refuses; on the ground a run of refused fixes still resets; a throttle
+// swing does not make the bias free
+static int strictRun(altLoopEst_t *e, const altLoopParams_t *p, uint32_t *t, float z, float secs, float thr)
+{
+    int fused = 0;
+    for (int n = 0; n < (int)(secs / 0.002f); n++) {
+        altLoopEstPredict(e, p, 0.0f, thr, 0.002f, *t);
+        *t += 2000;
+        if (n % 17 == 0) {
+            fused += altLoopEstFuse(e, p, z, *t - 100000, 0.0f, *t);
+        }
+    }
+    return fused;
+}
+
+static void testStrictGate(void)
+{
+    altLoopParams_t p;
+    altLoopParamsDefaults(&p);
+    altLoopEst_t e;
+    for (int strict = 0; strict < 2; strict++) {
+        altLoopEstInit(&e, &p, 0.3f);
+        uint32_t t = 1000000;
+        strictRun(&e, &p, &t, 0.3f, 3.0f, 0.36f);
+        e.strict = strict;
+        const int big = strictRun(&e, &p, &t, 0.8f, 3.0f, 0.36f);
+        printf("estimator %s: a 0.5 m step for 3 s: fused %d, estimate %.3f\n", strict ? "in flight" : "on the ground",
+               big, e.x[0]);
+        if (strict) {
+            CHECK(big == 0 && fabsf(e.x[0] - 0.3f) < 0.15f, "in flight a 0.5 m vision step is never taken (dead reckoning)");
+            const int back = strictRun(&e, &p, &t, 0.3f, 0.5f, 0.36f);
+            CHECK(back > 10 && fabsf(e.x[0] - 0.3f) < 0.02f, "the vision back where it was is fused again");
+            const int small = strictRun(&e, &p, &t, 0.43f, 1.0f, 0.36f);
+            printf("estimator in flight: a consistent 0.13 m step: fused %d, estimate %.3f\n", small, e.x[0]);
+            CHECK(small > 10 && fabsf(e.x[0] - 0.43f) < 0.02f, "a small consistent step is a new height");
+            // throttle swings 0.2 <-> 0.5 every 0.1 s for 2 s: the offset model's variance must not free the bias
+            for (int k = 0; k < 20; k++) {
+                strictRun(&e, &p, &t, 0.43f, 0.1f, k & 1 ? 0.5f : 0.2f);
+            }
+            printf("estimator in flight: bias sigma after throttle swings %.3f m/s^2\n", sqrtf(e.P[2][2]));
+            CHECK(sqrtf(e.P[2][2]) <= p.biasSigmaMax + 1e-4f, "throttle swings do not free the bias");
+        } else {
+            CHECK(big > 10 && fabsf(e.x[0] - 0.8f) < 0.02f, "on the ground a run of refused fixes still resets");
+        }
+    }
+}
+
+
+/* ------------------------------------------------- real flights (fixtures)
+ *
+ * Windows of the 20261203 real flights (the CSV files in src/test/altloop/real; one record per line: I the flown
+ * estimate at the window start, T a tick, F a vision fix, C a host command) replayed open loop: the throttle and the state follow the log, the estimator and the guards run on the logged accelerometer
+ * and vision fixes. What the guards must never do on a good hold, and must do in the bad event.
+ */
+
+#ifndef REAL_DIR
+#define REAL_DIR "real"
+#endif
+
+typedef struct realRec_s {
+    char kind;
+    double t, a, b, c, d, e;    // T: t accUp thr cosTilt state hover; F: arrive z capture sigma; C: at engage land zRef vzFf
+} realRec_t;
+
+typedef struct realRun_s {
+    double tGuard;              // first guard trip (FC s), -1 none
+    int guard;
+    double tTouch;              // first touchdown, -1 none
+    double dvPeak;              // peak |dvLeak| in the air
+    double tDvPeak;
+    int ticks;
+} realRun_t;
+
+static bool loadReal(const char *name, realRec_t **rec, int *n, double init[7])
+{
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s.csv", REAL_DIR, name);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        snprintf(path, sizeof(path), "src/test/altloop/%s/%s.csv", REAL_DIR, name);
+        f = fopen(path, "r");
+    }
+    if (!f) {
+        return false;
+    }
+    int cap = 4096;
+    realRec_t *r = malloc(cap * sizeof(*r));
+    int k = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#') {
+            continue;
+        }
+        if (line[0] == 'I') {
+            sscanf(line, "I,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &init[0], &init[1], &init[2], &init[3], &init[4], &init[5], &init[6]);
+            continue;
+        }
+        if (k == cap) {
+            cap *= 2;
+            r = realloc(r, cap * sizeof(*r));
+        }
+        realRec_t *q = &r[k];
+        memset(q, 0, sizeof(*q));
+        q->kind = line[0];
+        if (sscanf(line + 2, "%lf,%lf,%lf,%lf,%lf,%lf", &q->t, &q->a, &q->b, &q->c, &q->d, &q->e) >= 4) {
+            k++;
+        }
+    }
+    fclose(f);
+    *rec = r;
+    *n = k;
+    return true;
+}
+
+// init: t, z, vz, bias, hover, thr, zGround (the flown estimate at the window start)
+static bool replayReal(const char *name, const altLoopParams_t *pp, realRun_t *out)
+{
+    realRec_t *rec;
+    int n;
+    double init[7] = { 0 };
+    if (!loadReal(name, &rec, &n, init)) {
+        return false;
+    }
+    static altLoopCore_t c;
+    altLoopCoreInit(&c, pp);
+    c.hover.thr = (float)init[4];
+    altLoopEstInit(&c.est, &c.p, (float)init[1]);
+    c.est.x[1] = (float)init[2];
+    c.est.x[2] = (float)init[3];
+    c.est.P[0][0] = 0.02f * 0.02f;
+    c.est.P[1][1] = 0.05f * 0.05f;
+    c.est.P[2][2] = 0.1f * 0.1f;
+    c.est.initialised = true;
+    c.biasSlow = (float)init[3];
+    c.thrLag = c.thrOut = (float)init[5];
+    c.zGround = c.zFloorFix = (float)init[6];
+    memset(out, 0, sizeof(*out));
+    out->tGuard = out->tTouch = -1.0;
+    bool first = true;
+    uint32_t lastUs = 0;
+    uint16_t td = 0;
+    for (int i = 0; i < n; i++) {
+        const realRec_t *q = &rec[i];
+        const uint32_t us = (uint32_t)llround(q->t * 1e6);
+        if (q->kind == 'F') {
+            altLoopCoreFix(&c, (float)q->a, (uint32_t)llround(q->b * 1e6), (float)q->c, us);
+        } else if (q->kind == 'C') {
+            altLoopCoreCommand(&c, q->a > 0.5, q->b > 0.5, (float)q->c, (float)q->d, us);
+        } else if (q->kind == 'T') {
+            if (first) {
+                c.est.lastFixUs = c.est.lastFixCapUs = (uint32_t)llround(init[0] * 1e6);
+                c.state = (altLoopState_e)(int)q->d;
+            }
+            const float dt = first ? 0.01f : fminf(fmaxf((float)(us - lastUs) * 1e-6f, 0.0005f), 0.02f);
+            first = false;
+            lastUs = us;
+            const altLoopInput_t in = { .dt = dt, .nowUs = us, .accUp = (float)q->a, .cosTilt = (float)q->c,
+                                        .throttleRx = (float)q->b, .rpm = 0, .armed = true, .modeOk = true, .rxFailsafe = false };
+            altLoopCoreUpdate(&c, &in);
+            out->ticks++;
+            if (out->tTouch < 0.0 && c.touchdowns != td) {
+                out->tTouch = q->t;
+            }
+            td = c.touchdowns;
+            if (out->tGuard < 0.0 && c.guard != ALT_GUARD_NONE) {
+                out->tGuard = q->t;
+                out->guard = c.guard;
+            }
+            if ((c.state == ALT_STATE_FLY || c.state == ALT_STATE_LAND) && fabs(c.dvLeak) > out->dvPeak) {
+                out->dvPeak = fabs(c.dvLeak);
+                out->tDvPeak = q->t;
+            }
+            // open loop: the state, the throttle and the hover thrust it had learnt are the log's
+            if ((int)c.state != (int)q->d) {
+                c.state = (altLoopState_e)(int)q->d;
+                c.stateTime = c.contactTime = c.impactTime = c.blindTime = 0.0f;
+            }
+            c.thrOut = (float)q->b;
+            c.hover.thr = (float)q->e;
+        }
+    }
+    free(rec);
+    return true;
+}
+
+// the shipped defaults on the airframe's accelerometer model, in the 2.21 m room; guardDvAcc >= 0 overrides the vote
+static altLoopParams_t realParams(float guardDvAcc)
+{
+    altLoopParams_t p;
+    altLoopParamsDefaults(&p);
+    p.accThrK = 7.2f;
+    p.ceiling = 2.21f;
+    if (guardDvAcc >= 0.0f) {
+        p.guardDvAcc = guardDvAcc;
+    }
+    return p;
+}
+
+// good holds: the accelerometer of this airframe disagrees with good vision by up to 0.92 m/s of dvLeak while the
+// thrust sits at hover. The thrust's vote keeps the guard quiet; without it (guardDvAcc 0, the old rule) the same data
+// trips DISAGREE, so the fixture does show the false trip
+static void testRealHold(const char *name, const char *what)
+{
+    realRun_t r, o;
+    const altLoopParams_t p = realParams(-1.0f);
+    const altLoopParams_t p0 = realParams(0.0f);
+    if (!replayReal(name, &p, &r) || !replayReal(name, &p0, &o)) {
+        CHECK(false, "real fixture %s found", name);
+        return;
+    }
+    printf("real %s: %d ticks, peak |dvLeak| %.2f m/s at %.2f s; guard trip %s (old rule: %s)\n", what, r.ticks, r.dvPeak,
+           r.tDvPeak, r.tGuard < 0.0 ? "none" : "YES", o.tGuard < 0.0 ? "none" : "DISAGREE");
+    CHECK(r.tGuard < 0.0, "real %s: no guard trips on a good hold (guard %d at %.2f s)", what, r.guard, r.tGuard);
+    CHECK(o.tGuard > 0.0 && o.guard == ALT_GUARD_DISAGREE,
+          "real %s: without the thrust's vote the same data trips DISAGREE (the fixture reproduces the false trip)", what);
+    CHECK(r.dvPeak > 0.40f, "real %s: the accelerometer disagrees with the fixes by %.2f m/s", what, r.dvPeak);
+}
+
+// the 030646 bad event: the vision zigzags, the quad climbs into the ceiling (contact at 243.84 s). A guard must have
+// caught it before (the replay's CLIMB trips 0.8 s ahead)
+static void testRealBadEvent(void)
+{
+    realRun_t r;
+    const altLoopParams_t p = realParams(-1.0f);
+    if (!replayReal("bad", &p, &r)) {
+        CHECK(false, "real fixture bad found");
+        return;
+    }
+    printf("real bad event (030646): first guard %d at %.2f s (ceiling contact 243.84 s)\n", r.guard, r.tGuard);
+    CHECK(r.tGuard > 0.0 && r.tGuard < 243.84 - 0.3, "real bad event: a guard trips %.2f s before the ceiling contact",
+          243.84 - r.tGuard);
+}
+
+// 201850 engagement 3: vision lost, blind landing. The quad hit the floor at 161.66 s (the impact spike); the
+// estimate was still at about -1 m/s, the flown firmware never called it down and the motors ran at 92 % of hover on
+// the floor until the host let go 2.6 s later
+static void testRealBlindLanding(void)
+{
+    realRun_t r;
+    const altLoopParams_t p = realParams(-1.0f);
+    if (!replayReal("eng3", &p, &r)) {
+        CHECK(false, "real fixture eng3 found");
+        return;
+    }
+    printf("real blind landing (201850 eng 3): touchdown at %.3f s (floor impact 161.66 s)\n", r.tTouch);
+    CHECK(r.tTouch >= 161.66 && r.tTouch < 161.66 + 0.3, "real blind landing: touchdown %.3f s after the impact",
+          r.tTouch - 161.66);
+}
+
+static void testRealFlights(void)
+{
+    testRealHold("g2", "030646 hold 2 (dvLeak peak)");
+    testRealHold("g3", "030646 hold 3 (old trips)");
+    testRealHold("eng1", "201850 engagement 1 (false landing)");
+    testRealBadEvent();
+    testRealBlindLanding();
+}
+
 int main(int argc, char **argv)
 {
     verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -490,12 +779,15 @@ int main(int argc, char **argv)
     testHold(2.0f);
     testLand();
     testTakeoffVisionGap();
+    testStrictGate();
     testVisionGapAir();
     testVisionLoss();
     testLinkLoss();
     testHostStall();
     testHostGapRecover();
+    testTakeoffHostLoss();
     testBlindBias();
+    testRealFlights();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures ? 1 : 0;
 }
